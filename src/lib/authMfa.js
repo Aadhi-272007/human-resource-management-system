@@ -32,8 +32,38 @@ export function createInitialAdmin(fullName, email, password) {
   });
 }
 
-export async function loginWithMfa(email, password) {
-  const result = await post("login", { email, password });
+export async function registerAccount(fullName, username, email, password) {
+  return post("register", {
+    full_name: fullName,
+    username,
+    email,
+    password
+  });
+}
+
+export async function getAuthUsers() {
+  const response = await fetch(`${apiBase()}/api/auth/users`, {
+    credentials: "include"
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(result.error || "Unable to load accounts.");
+  return result;
+}
+
+export async function approveAuthUser(userId, employeeId) {
+  const response = await fetch(`${apiBase()}/api/auth/users/${encodeURIComponent(userId)}`, {
+    method: "PATCH",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ status: "active", employee_id: employeeId })
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(result.error || "Unable to approve account.");
+  return result;
+}
+
+export async function loginWithMfa(identifier, password) {
+  const result = await post("login", { identifier, password });
   if (typeof window !== "undefined") {
     window.sessionStorage.setItem("aasu_authenticated_tab", "active");
   }

@@ -38,6 +38,7 @@ function verifyPassword(password, stored) {
 function publicUser(row) {
   return {
     id: row.id,
+    username: row.username || null,
     email: row.email,
     full_name: row.full_name,
     role: row.role,
@@ -98,6 +99,52 @@ function registerAuth({ app, db }) {
       value TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
+  `);
+
+  // Backward-compatible username migration.
+  const authColumns = new Set(
+    db.pragma("table_info(LocalAuthUser)").map(column => column.name)
+  );
+
+  if (!authColumns.has("username")) {
+    db.exec("ALTER TABLE LocalAuthUser ADD COLUMN username TEXT");
+  }
+
+  const usersWithoutUsername = db.prepare(
+    "SELECT id, email FROM LocalAuthUser WHERE username IS NULL OR username=''"
+  ).all();
+
+  const usernameExists = db.prepare(
+    "SELECT id FROM LocalAuthUser WHERE username=? COLLATE NOCASE"
+  );
+
+  const saveUsername = db.prepare(
+    "UPDATE LocalAuthUser SET username=? WHERE id=?"
+  );
+
+  for (const user of usersWithoutUsername) {
+    const localPart = String(user.email || "")
+      .split("@")[0]
+      .toLowerCase()
+      .replace(/[^a-z0-9_]/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .slice(0, 24);
+
+    const base = localPart || "user";
+    let username = base;
+    let suffix = 1;
+
+    while (usernameExists.get(username)) {
+      username = `${base.slice(0, 20)}_${suffix++}`;
+    }
+
+    saveUsername.run(username, user.id);
+  }
+
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_auth_user_username
+    ON LocalAuthUser(username COLLATE NOCASE)
+    WHERE username IS NOT NULL AND username <> ''
   `);
 
   const savedPrimary = db.prepare(
@@ -213,31 +260,96 @@ function registerAuth({ app, db }) {
     };
   }
 
-  app.post("/api/auth/login", (req, res) => {
+  app.post("/api/auth/register", (req, res) => {
+    const fullName = String(req.body?.full_name || "").trim();
+    const username = String(req.body?.username || "").trim().toLowerCase();
     const email = String(req.body?.email || "").trim().toLowerCase();
     const password = String(req.body?.password || "");
-    if (!email || !password || password.length > 256) {
-      return res.status(400).json({ error: "Enter your email and password." });
+
+    if (fullName.length < 2 || fullName.length > 120) {
+      return res.status(400).json({ error: "Enter your full name (2–120 characters)." });
+    }
+    if (!/^[a-z0-9_]{3,24}$/.test(username)) {
+      return res.status(400).json({
+        error: "Username must be 3–24 characters using letters, numbers or underscores."
+      });
+    }
+    if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ error: "Enter a valid email address." });
+    }
+    if (password.length < 12 || password.length > 256) {
+      return res.status(400).json({ error: "Password must contain at least 12 characters." });
     }
 
-    const attemptKey = `${req.ip || "local"}:${email}`;
+    if (db.prepare("SELECT id FROM LocalAuthUser WHERE email=?").get(email)) {
+      return res.status(409).json({ error: "An account with this email already exists." });
+    }
+    if (db.prepare("SELECT id FROM LocalAuthUser WHERE username=? COLLATE NOCASE").get(username)) {
+      return res.status(409).json({ error: "That username is already taken." });
+    }
+
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+
+    db.prepare(`
+      INSERT INTO LocalAuthUser
+      (id,username,email,full_name,role,employee_id,password_hash,status,must_change_password,created_at,updated_at)
+      VALUES (?,?,?,?,'employee',NULL,?,'pending',0,?,?)
+    `).run(id, username, email, fullName, passwordHash(password), now, now);
+
+    res.status(201).json({
+      success: true,
+      status: "pending",
+      message: "Registration received. Your account will be available after administrator approval."
+    });
+  });
+
+  app.post("/api/auth/login", (req, res) => {
+    const identifier = String(req.body?.identifier || req.body?.email || "").trim().toLowerCase();
+    const password = String(req.body?.password || "");
+
+    if (!identifier || identifier.length > 254 || !password || password.length > 256) {
+      return res.status(400).json({ error: "Enter your username or email and password." });
+    }
+
+    const attemptKey = `${req.ip || "local"}:${identifier}`;
     const attempt = loginAttempts.get(attemptKey);
+
     if (attempt && attempt.count >= 10 && Date.now() - attempt.started < 15 * 60 * 1000) {
       return res.status(429).json({ error: "Too many login attempts. Try again in 15 minutes." });
     }
 
-    const user = db.prepare("SELECT * FROM LocalAuthUser WHERE email=?").get(email);
-    if (!user || user.id !== primaryAdminId() || user.status !== "active" || !verifyPassword(password, user.password_hash)) {
+    const user = db.prepare(`
+      SELECT * FROM LocalAuthUser
+      WHERE email=? COLLATE NOCASE OR username=? COLLATE NOCASE
+      LIMIT 1
+    `).get(identifier, identifier);
+
+    if (!user || !verifyPassword(password, user.password_hash)) {
       const current = loginAttempts.get(attemptKey);
       if (!current || Date.now() - current.started >= 15 * 60 * 1000) {
         loginAttempts.set(attemptKey, { count: 1, started: Date.now() });
       } else {
         current.count++;
       }
-      return res.status(401).json({ error: "Invalid email or password." });
+      return res.status(401).json({ error: "Invalid username/email or password." });
+    }
+
+    if (user.status === "pending") {
+      return res.status(403).json({ error: "Your account is awaiting administrator approval." });
+    }
+
+    if (user.status !== "active") {
+      return res.status(401).json({ error: "Invalid username/email or password." });
+    }
+
+    if (user.role === "employee" &&
+        (!user.employee_id || !findEmployeeById(db, user.employee_id))) {
+      return res.status(403).json({ error: "Your employee account is not linked. Contact the administrator." });
     }
 
     loginAttempts.delete(attemptKey);
+
     const token = crypto.randomBytes(32).toString("base64url");
     const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
     const now = new Date().toISOString();
@@ -290,63 +402,71 @@ function registerAuth({ app, db }) {
 
   app.get("/api/auth/users", requireAuth, requireRoles("super_admin"), (req, res) => {
     const users = db.prepare(`
-      SELECT id,email,full_name,role,employee_id,status,must_change_password,created_at
+      SELECT id,username,email,full_name,role,employee_id,status,must_change_password,created_at
       FROM LocalAuthUser ORDER BY created_at
     `).all().map(u => ({ ...u, must_change_password: Boolean(u.must_change_password) }));
     res.json(users);
   });
 
-  app.post("/api/auth/users", requireAuth, requireRoles("super_admin"), (req, res) => {
-    return res.status(403).json({ error: "AASU is configured for one HR administrator login." });
-    const email = String(req.body?.email || "").trim().toLowerCase();
-    const fullName = String(req.body?.full_name || "").trim();
-    const role = String(req.body?.role || "employee");
-    const employeeId = req.body?.employee_id ? String(req.body.employee_id) : null;
-
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !fullName || fullName.length > 120 || !ROLES.has(role)) {
-      return res.status(400).json({ error: "Provide a valid email, name and role." });
-    }
-    if (role === "employee" && (!employeeId || !findEmployeeById(db, employeeId))) {
-      return res.status(400).json({ error: "An employee account must be linked to an existing employee record." });
-    }
-    if (db.prepare("SELECT id FROM LocalAuthUser WHERE email=?").get(email)) {
-      return res.status(409).json({ error: "An account with this email already exists." });
-    }
-
-    const password = generatedPassword();
-    const id = crypto.randomUUID();
-    const now = new Date().toISOString();
-    db.prepare(`
-      INSERT INTO LocalAuthUser
-      (id,email,full_name,role,employee_id,password_hash,status,must_change_password,created_at,updated_at)
-      VALUES (?,?,?,?,?,?,'active',1,?,?)
-    `).run(id, email, fullName, role, employeeId, passwordHash(password), now, now);
-
-    res.status(201).json({
-      user: { id, email, full_name: fullName, role, employee_id: employeeId, status: "active" },
-      initial_password: password
+  app.post("/api/auth/users", requireAuth, requireRoles("super_admin"), (_req, res) => {
+    return res.status(410).json({
+      error: "Use employee self-registration and the account approval workflow."
     });
   });
 
   app.patch("/api/auth/users/:id", requireAuth, requireRoles("super_admin"), (req, res) => {
     const target = db.prepare("SELECT * FROM LocalAuthUser WHERE id=?").get(req.params.id);
     if (!target) return res.status(404).json({ error: "Account not found." });
-    if (target.id !== primaryAdminId()) {
-      return res.status(403).json({ error: "Only the primary HR administrator account can be managed." });
+
+    if (target.id === primaryAdminId()) {
+      return res.status(403).json({ error: "The primary Super Admin account cannot be managed here." });
     }
 
-    const role = req.body?.role === undefined ? target.role : String(req.body.role);
-    const status = req.body?.status === undefined ? target.status : String(req.body.status);
-    if (!ROLES.has(role) || !["active", "disabled"].includes(status)) {
-      return res.status(400).json({ error: "Invalid role or account status." });
+    if (target.role !== "employee") {
+      return res.status(403).json({ error: "Only employee accounts can be managed here." });
     }
-    if (target.id === req.user.id && (role !== "super_admin" || status !== "active")) {
-      return res.status(400).json({ error: "You cannot disable or demote your own Super Admin account." });
+
+    const status = req.body?.status === undefined
+      ? target.status
+      : String(req.body.status);
+
+    const employeeId = req.body?.employee_id === undefined
+      ? target.employee_id
+      : String(req.body.employee_id || "").trim() || null;
+
+    if (!["pending", "active", "disabled"].includes(status)) {
+      return res.status(400).json({ error: "Invalid account status." });
     }
-    db.prepare("UPDATE LocalAuthUser SET role=?,status=?,updated_at=? WHERE id=?")
-      .run(role, status, new Date().toISOString(), target.id);
-    if (status === "disabled") db.prepare("DELETE FROM LocalAuthSession WHERE user_id=?").run(target.id);
-    res.json({ success: true });
+
+    if (status === "active") {
+      if (!employeeId) {
+        return res.status(400).json({ error: "Select an employee record before approving this account." });
+      }
+
+      const employee = findEmployeeById(db, employeeId);
+      if (!employee) {
+        return res.status(400).json({ error: "The selected employee record does not exist." });
+      }
+
+      if (String(employee.email || "").trim().toLowerCase() !== target.email.toLowerCase()) {
+        return res.status(400).json({
+          error: "The employee record email must exactly match the registered account email."
+        });
+      }
+    }
+
+    const now = new Date().toISOString();
+    db.prepare(`
+      UPDATE LocalAuthUser
+      SET employee_id=?,status=?,updated_at=?
+      WHERE id=?
+    `).run(employeeId, status, now, target.id);
+
+    if (status !== "active") {
+      db.prepare("DELETE FROM LocalAuthSession WHERE user_id=?").run(target.id);
+    }
+
+    res.json({ success: true, status, employee_id: employeeId });
   });
 
   app.post("/api/auth/users/:id/reset-password", requireAuth, requireRoles("super_admin"), (req, res) => {

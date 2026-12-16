@@ -2,7 +2,7 @@ import { db } from "@/lib/db";
 
 import { useCallback, useEffect, useState } from "react";
 import { createFileRoute } from "@tanstack/react-router";
-import { Save, Settings as SettingsIcon, ShieldCheck, UserCog } from "lucide-react";
+import { Save, Settings as SettingsIcon, ShieldCheck, UserCog, CheckCircle2, RefreshCw } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -12,6 +12,7 @@ import PageHeader from "@/components/aasu/PageHeader";
 import SectionCard from "@/components/aasu/SectionCard";
 import { asList } from "@/lib/format";
 import { useAuth } from "@/lib/AuthContext";
+import { getAuthUsers, approveAuthUser } from "@/lib/authMfa";
 import { logAudit } from "@/lib/audit";
 import { cn } from "@/lib/utils";
 
@@ -45,6 +46,11 @@ function SettingsPage() {
   const [form, setForm] = useState(DEFAULTS);
   const [message, setMessage] = useState("");
   const [saving, setSaving] = useState(false);
+  const [accounts, setAccounts] = useState([]);
+  const [employees, setEmployees] = useState([]);
+  const [approvalLoading, setApprovalLoading] = useState(false);
+  const [approvingId, setApprovingId] = useState("");
+  const [approvalMessage, setApprovalMessage] = useState("");
 
   const load = useCallback(async () => {
     const result = asList(await db.entities.AppSettings.list("-created_date", 5));
@@ -57,6 +63,43 @@ function SettingsPage() {
   useEffect(() => {
     load();
   }, [load]);
+
+  const loadApprovals = useCallback(async () => {
+    if (user?.role !== "super_admin") return;
+
+    setApprovalLoading(true);
+    setApprovalMessage("");
+    try {
+      const [userRows, employeeRows] = await Promise.all([
+        getAuthUsers(),
+        db.entities.Employee.list("-created_date", 500)
+      ]);
+      setAccounts(Array.isArray(userRows) ? userRows : []);
+      setEmployees(asList(employeeRows));
+    } catch (error) {
+      setApprovalMessage(error?.message || "Unable to load pending accounts.");
+    } finally {
+      setApprovalLoading(false);
+    }
+  }, [user?.role]);
+
+  useEffect(() => {
+    loadApprovals();
+  }, [loadApprovals]);
+
+  const approveAccount = async (account, employee) => {
+    setApprovingId(account.id);
+    setApprovalMessage("");
+    try {
+      await approveAuthUser(account.id, employee.id);
+      setApprovalMessage(`${account.full_name} has been approved and linked to the employee record.`);
+      await loadApprovals();
+    } catch (error) {
+      setApprovalMessage(error?.message || "Unable to approve this account.");
+    } finally {
+      setApprovingId("");
+    }
+  };
 
   const save = async () => {
     setSaving(true);
@@ -194,6 +237,92 @@ function SettingsPage() {
             Statutory rates are not assumed by the platform. Enter the rates that apply to your organisation; nothing is calculated until you do.
           </p>
         </SectionCard>
+
+        {user?.role === "super_admin" && (
+          <SectionCard
+            title="Employee account approvals"
+            description="Review registrations and link them to existing employee records."
+            icon={CheckCircle2}
+          >
+            <div className="mb-3 flex items-center justify-between gap-3">
+              <p className="text-xs text-muted-foreground">
+                {accounts.filter(account => account.status === "pending").length} pending registration(s)
+              </p>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={loadApprovals}
+                disabled={approvalLoading}
+              >
+                <RefreshCw className={`mr-1.5 h-3.5 w-3.5 ${approvalLoading ? "animate-spin" : ""}`} />
+                Refresh
+              </Button>
+            </div>
+
+            {approvalMessage && (
+              <p className="mb-3 rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground" role="status">
+                {approvalMessage}
+              </p>
+            )}
+
+            {approvalLoading ? (
+              <p className="py-4 text-center text-xs text-muted-foreground">Loading registrations...</p>
+            ) : accounts.filter(account => account.status === "pending").length === 0 ? (
+              <p className="rounded-lg bg-muted/40 px-3 py-4 text-center text-xs text-muted-foreground">
+                No pending registrations.
+              </p>
+            ) : (
+              <div className="space-y-3">
+                {accounts.filter(account => account.status === "pending").map(account => {
+                  const matches = employees.filter(employee =>
+                    String(employee.email || "").trim().toLowerCase() ===
+                    String(account.email || "").trim().toLowerCase()
+                  );
+                  const match = matches.length === 1 ? matches[0] : null;
+
+                  return (
+                    <div key={account.id} className="rounded-lg border border-border p-3">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold">{account.full_name}</p>
+                          <p className="text-xs text-muted-foreground">{account.email}</p>
+                          <p className="text-xs text-muted-foreground">@{account.username}</p>
+                        </div>
+                        <span className="rounded-full bg-amber-500/10 px-2 py-1 text-[10px] font-semibold text-amber-600">
+                          Pending
+                        </span>
+                      </div>
+
+                      {match ? (
+                        <div className="mt-3 space-y-2">
+                          <p className="text-xs text-muted-foreground">
+                            Matching employee: <span className="font-medium text-foreground">{match.full_name || match.name || match.id}</span>
+                          </p>
+                          <Button
+                            type="button"
+                            size="sm"
+                            className="w-full"
+                            disabled={Boolean(approvingId)}
+                            onClick={() => approveAccount(account, match)}
+                          >
+                            {approvingId === account.id ? "Approving..." : "Approve and link employee"}
+                          </Button>
+                        </div>
+                      ) : (
+                        <p className="mt-3 rounded-md bg-muted/50 px-2.5 py-2 text-xs text-muted-foreground">
+                          {matches.length > 1
+                            ? "Multiple employee records use this email. Resolve the duplicate before approval."
+                            : "No employee record matches this email. Create the employee record with this exact email before approval."}
+                        </p>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </SectionCard>
+        )}
 
         <SectionCard title="Your account" icon={UserCog}>
           <div className="space-y-1 text-[12.5px]">
