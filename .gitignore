@@ -1,0 +1,47 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+.dev.vars*
+*.local
+
+# Logs
+*.log
+npm-debug.log*
+
+# Build output
+dist/
+.tanstack/
+src/routeTree.gen.ts
+
+# Editors and operating system
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+*.sw?
+
+# Local data, credentials and backups
+/data/
+/backups/
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+aasu-initial-credentials.txt
+
+# Legacy source backups
+*.backup
+/.auth-removal-backup/
+/.local-db-wiring-backup/
+
+# Private credentials and local secrets
+*.pem
+*.key
+*.p12
+*.pfx
+*credentials*

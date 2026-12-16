@@ -1,0 +1,21 @@
+export const EMPTY_DASHBOARD = {
+  metrics: {
+    total: 0,
+    active: 0,
+    inactive: 0,
+    onLeave: 0,
+    openPositions: 0,
+    pendingLeave: 0,
+    newJoiners: 0,
+  },
+  growth: [],
+  departments: [],
+  attendance: [],
+  pipeline: [],
+  approvals: [],
+  activities: [],
+  interviews: [],
+  holidays: [],
+  documents: [],
+  insights: [],
+};
